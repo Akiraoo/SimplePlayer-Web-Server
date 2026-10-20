@@ -286,10 +286,10 @@ async function scanLibraryChanges(){
       const changedFile=!old||old.mtime!==t.mtime||old.size!==t.size||!hasMetadataCache(t);
       if(changedFile){
         const meta=await readMetadata(t);
-        songNameList.set(t.id,{title:meta.title||t.name,artist:meta.artist||'',album:meta.album||'',hasCover:!!meta.hasCover});
+        songNameList.set(t.id,{title:meta.title||t.name,artist:meta.artist||'',album:meta.album||'',hasCover:!!meta.hasCover,duration:Number(meta.duration)||0});
       }else{
         const meta=readMetadataCache(t);
-        if(meta)songNameList.set(t.id,{title:meta.title||t.name,artist:meta.artist||'',album:meta.album||'',hasCover:!!meta.hasCover});
+        if(meta)songNameList.set(t.id,{title:meta.title||t.name,artist:meta.artist||'',album:meta.album||'',hasCover:!!meta.hasCover,duration:Number(meta.duration)||0});
       }
     }
     syncFolderPlaylists(cachedTracks);
@@ -333,7 +333,8 @@ function readMetadataCache(track){
     const stat=fs.statSync(file);
     if(stat.isFile()){
       const data=JSON.parse(fs.readFileSync(file,'utf8'));
-      if(Number(data?.mtime)===Number(track.mtime) && Number(data?.size)===Number(track.size)){
+      // Caches written before durations were stored are re-read once.
+      if(Number(data?.mtime)===Number(track.mtime) && Number(data?.size)===Number(track.size) && data.duration!==undefined){
         const normalized=normalizeLyrics(data.lyrics);
         const changed=JSON.stringify(normalized)!==JSON.stringify(Array.isArray(data.lyrics)?data.lyrics:[]);
         if(changed){data.lyrics=normalized;try{fs.writeFileSync(file,JSON.stringify(data));}catch{}}
@@ -380,12 +381,12 @@ async function readMetadata(track){
     }else{
       const old=findCachedCover(track.id);if(old)try{fs.rmSync(old,{force:true})}catch{}
     }
-    const data={mtime:track.mtime,size:track.size,title:common.title||track.name,artist:common.artist||common.artists?.join(', ')||'',album:common.album||'',lyrics,hasCover:!!picture,coverFormat:picture?.format||null};
+    const data={mtime:track.mtime,size:track.size,title:common.title||track.name,artist:common.artist||common.artists?.join(', ')||'',album:common.album||'',duration:Number(meta.format?.duration)||0,lyrics,hasCover:!!picture,coverFormat:picture?.format||null};
     try{fs.writeFileSync(metadataCachePath(track.id),JSON.stringify(data));}catch(e){console.warn('Metadata cache write failed:',track.path,e.message);}
     return data;
   }catch(e){
     console.warn(`Metadata read failed: ${track.path}: ${e.message}`);
-    const data={mtime:track.mtime,size:track.size,title:track.name,artist:'',album:'',lyrics:[],hasCover:false,coverFormat:null};
+    const data={mtime:track.mtime,size:track.size,title:track.name,artist:'',album:'',duration:0,lyrics:[],hasCover:false,coverFormat:null};
     try{fs.writeFileSync(metadataCachePath(track.id),JSON.stringify(data));}catch{}
     return data;
   }
@@ -445,7 +446,7 @@ const handleRequest=async(req,res)=>{try{const u=new URL(req.url,`http://${req.h
     });
   }
 
-  if(p==='/api/library'&&req.method==='GET'){const enriched=cachedTracks.map(t=>{const meta=songNameList.get(t.id)||readMetadataCache(t)||{};return {...t,title:meta.title||t.name,artist:meta.artist||'',album:meta.album||'',hasCover:!!meta.hasCover}});return json(res,200,{tracks:enriched});}
+  if(p==='/api/library'&&req.method==='GET'){const enriched=cachedTracks.map(t=>{const meta=songNameList.get(t.id)||readMetadataCache(t)||{};return {...t,title:meta.title||t.name,artist:meta.artist||'',album:meta.album||'',hasCover:!!meta.hasCover,duration:Number(meta.duration)||0}});return json(res,200,{tracks:enriched});}
   if(p==='/api/playlists'&&req.method==='GET'){return json(res,200,normalizePlaylists(loadPlaylists()));}
   const cv=p.match(/^\/api\/track\/([^/]+)\/cover$/);
   if(cv&&req.method==='GET'){scanLibrary();const id=decodeURIComponent(cv[1]);const t=cachedTracks.find(x=>x.id===id);if(!t)return res.writeHead(404).end();const meta=readMetadataCache(t);let cover=findCachedCover(id);if(!cover||!meta||Number(meta.mtime)!==Number(t.mtime)||Number(meta.size)!==Number(t.size)){await readMetadata(t);cover=findCachedCover(id);}if(!cover)return res.writeHead(404,{'Cache-Control':'no-store'}).end();const ext=path.extname(cover).toLowerCase();const format=ext==='.png'?'image/png':ext==='.webp'?'image/webp':'image/jpeg';const st=fs.statSync(cover);res.writeHead(200,{'Content-Type':format,'Content-Length':st.size,'Cache-Control':'no-store','Access-Control-Allow-Origin':'*'});return fs.createReadStream(cover).pipe(res);}
@@ -524,7 +525,7 @@ const handleRequest=async(req,res)=>{try{const u=new URL(req.url,`http://${req.h
   const ap=p.match(/^\/audio\/(.+)$/);if(ap&&['GET','HEAD'].includes(req.method)){const rel=decodeURIComponent(ap[1]),file=safePath(rel);if(!file)return res.writeHead(403).end();return streamFile(req,res,file);}
   if(req.socket.localPort===MOBILE_PORT)return json(res,404,{error:'Not found'});
   let rel=p==='/'?'index.html':p.slice(1);rel=decodeURIComponent(rel);const file=path.resolve(PUBLIC_DIR,rel);if(file!==PUBLIC_DIR&&!file.startsWith(PUBLIC_DIR+path.sep))return res.writeHead(403).end();let st;try{st=fs.statSync(file)}catch{return res.writeHead(404).end();}const ext=path.extname(file).toLowerCase();const mime={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif','.svg':'image/svg+xml','.ico':'image/x-icon','.json':'application/json; charset=utf-8','.webmanifest':'application/manifest+json'}[ext]||'application/octet-stream';res.writeHead(200,{'Content-Type':mime,'Cache-Control':ext==='.html'||ext==='.js'||ext==='.css'?'no-cache':'public,max-age=86400'});if(req.method==='HEAD')return res.end();fs.createReadStream(file).pipe(res);
-}catch(e){console.error(e);json(res,500,{error:'Server error'});}};
+}catch(e){if(e instanceof URIError){if(!res.headersSent)res.writeHead(400);return res.end();}console.error(e);if(!res.headersSent)json(res,500,{error:'Server error'});else res.end();}};
 function printStatus(){const nets=os.networkInterfaces(),ips=[];for(const xs of Object.values(nets))for(const x of(xs||[]))if(x.family==='IPv4'&&!x.internal)ips.push(x.address);console.log('Simple Player');console.log(`Music dir: ${MUSIC_DIR}`);console.log(`Cache dir: ${CACHE_DIR}`);console.log(`Local: http://localhost:${PORT}`);console.log(`Public origin: ${PUBLIC_ORIGIN || '(not set — share pages use the request host)'}`);console.log(`Tracks: ${cachedTracks.length}`);if(!fs.existsSync(MUSIC_DIR))console.warn('Music files does not exist.');for(const ip of ips)console.log(`LAN: http://${ip}:${PORT}`);}
 const server=http.createServer(handleRequest);
 setInterval(()=>{if(customLists)pruneCustomLists();},60*60*1000).unref();
