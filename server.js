@@ -317,7 +317,8 @@ function normalizeLyrics(lyrics){
   const out=[];const seen=new Set();
   for(const raw of lyrics){
     const text=String(raw?.text??'').trimEnd();
-    const hasTime=Number.isFinite(Number(raw?.time));
+    // Number(null) is 0: an unsynced line (time null) must not become a line at 0:00
+    const hasTime=raw?.time!=null&&raw.time!==''&&Number.isFinite(Number(raw.time));
     const time=hasTime?Number(raw.time):null;
     if(!text.trim()&&!hasTime)continue;
     const key=hasTime?`t:${time}|${text}`:`u:${text}`;
@@ -327,6 +328,12 @@ function normalizeLyrics(lyrics){
   if(out.some(x=>Number.isFinite(x.time)))out.sort((a,b)=>(a.time??Infinity)-(b.time??Infinity));
   return out;
 }
+// Bumped when cached lyrics must be re-read from the file. 2: caches written before it may
+// hold unsynced lyrics with every line at time 0 (see normalizeLyrics).
+const LYRICS_CACHE_VERSION=2;
+function flatLyrics(lyrics){
+  return Array.isArray(lyrics)&&lyrics.length>1&&lyrics.every(x=>Number.isFinite(x?.time)&&x.time===lyrics[0].time);
+}
 function readMetadataCache(track){
   try{
     const file=metadataCachePath(track.id);
@@ -334,7 +341,9 @@ function readMetadataCache(track){
     if(stat.isFile()){
       const data=JSON.parse(fs.readFileSync(file,'utf8'));
       // Caches written before durations were stored are re-read once.
-      if(Number(data?.mtime)===Number(track.mtime) && Number(data?.size)===Number(track.size) && data.duration!==undefined){
+      // Older caches whose lyrics all share one time are re-read too.
+      const stale=data?.lyricsVersion!==LYRICS_CACHE_VERSION&&flatLyrics(data?.lyrics);
+      if(!stale && Number(data?.mtime)===Number(track.mtime) && Number(data?.size)===Number(track.size) && data.duration!==undefined){
         const normalized=normalizeLyrics(data.lyrics);
         const changed=JSON.stringify(normalized)!==JSON.stringify(Array.isArray(data.lyrics)?data.lyrics:[]);
         if(changed){data.lyrics=normalized;try{fs.writeFileSync(file,JSON.stringify(data));}catch{}}
@@ -381,12 +390,12 @@ async function readMetadata(track){
     }else{
       const old=findCachedCover(track.id);if(old)try{fs.rmSync(old,{force:true})}catch{}
     }
-    const data={mtime:track.mtime,size:track.size,title:common.title||track.name,artist:common.artist||common.artists?.join(', ')||'',album:common.album||'',duration:Number(meta.format?.duration)||0,lyrics,hasCover:!!picture,coverFormat:picture?.format||null};
+    const data={mtime:track.mtime,size:track.size,title:common.title||track.name,artist:common.artist||common.artists?.join(', ')||'',album:common.album||'',duration:Number(meta.format?.duration)||0,lyrics,lyricsVersion:LYRICS_CACHE_VERSION,hasCover:!!picture,coverFormat:picture?.format||null};
     try{fs.writeFileSync(metadataCachePath(track.id),JSON.stringify(data));}catch(e){console.warn('Metadata cache write failed:',track.path,e.message);}
     return data;
   }catch(e){
     console.warn(`Metadata read failed: ${track.path}: ${e.message}`);
-    const data={mtime:track.mtime,size:track.size,title:track.name,artist:'',album:'',duration:0,lyrics:[],hasCover:false,coverFormat:null};
+    const data={mtime:track.mtime,size:track.size,title:track.name,artist:'',album:'',duration:0,lyrics:[],lyricsVersion:LYRICS_CACHE_VERSION,hasCover:false,coverFormat:null};
     try{fs.writeFileSync(metadataCachePath(track.id),JSON.stringify(data));}catch{}
     return data;
   }
