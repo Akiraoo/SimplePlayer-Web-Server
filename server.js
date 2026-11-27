@@ -321,16 +321,17 @@ function normalizeLyrics(lyrics){
     const hasTime=raw?.time!=null&&raw.time!==''&&Number.isFinite(Number(raw.time));
     const time=hasTime?Number(raw.time):null;
     if(!text.trim()&&!hasTime)continue;
-    const key=hasTime?`t:${time}|${text}`:`u:${text}`;
-    if(seen.has(key))continue;
-    seen.add(key);out.push({time,text});
+    // only timed lines are de-duplicated: unsynced text repeats on purpose (a chorus)
+    if(hasTime){const key=`${time}|${text}`;if(seen.has(key))continue;seen.add(key);}
+    out.push({time,text});
   }
   if(out.some(x=>Number.isFinite(x.time)))out.sort((a,b)=>(a.time??Infinity)-(b.time??Infinity));
   return out;
 }
 // Bumped when cached lyrics must be re-read from the file. 2: caches written before it may
-// hold unsynced lyrics with every line at time 0 (see normalizeLyrics).
-const LYRICS_CACHE_VERSION=2;
+// hold unsynced lyrics with every line at time 0 (see normalizeLyrics). 3: repeated unsynced
+// lines (a chorus) were dropped.
+const LYRICS_CACHE_VERSION=3;
 function flatLyrics(lyrics){
   return Array.isArray(lyrics)&&lyrics.length>1&&lyrics.every(x=>Number.isFinite(x?.time)&&x.time===lyrics[0].time);
 }
@@ -341,8 +342,9 @@ function readMetadataCache(track){
     if(stat.isFile()){
       const data=JSON.parse(fs.readFileSync(file,'utf8'));
       // Caches written before durations were stored are re-read once.
-      // Older caches whose lyrics all share one time are re-read too.
-      const stale=data?.lyricsVersion!==LYRICS_CACHE_VERSION&&flatLyrics(data?.lyrics);
+      // Older caches with unsynced lyrics (or lyrics that all share one time) are re-read too.
+      const stale=data?.lyricsVersion!==LYRICS_CACHE_VERSION&&Array.isArray(data?.lyrics)
+        &&(flatLyrics(data.lyrics)||data.lyrics.some(x=>!Number.isFinite(x?.time)));
       if(!stale && Number(data?.mtime)===Number(track.mtime) && Number(data?.size)===Number(track.size) && data.duration!==undefined){
         const normalized=normalizeLyrics(data.lyrics);
         const changed=JSON.stringify(normalized)!==JSON.stringify(Array.isArray(data.lyrics)?data.lyrics:[]);
@@ -374,15 +376,21 @@ async function readMetadata(track){
     const meta=await mm.parseFile(file,{skipCovers:false,duration:false});
     const common=meta.common||{};
     const lyricTags=Array.isArray(common.lyrics)?common.lyrics:[];
-    let lyrics=[];
+    // Synced tags win over unsynced ones. A file often carries the same text in several
+    // tags (ID3 + Vorbis comments, or two languages with the same text): each distinct
+    // unsynced text is used once, but its own repeated lines are kept.
+    const synced=[],plain=[],seenText=new Set();
     for(const tag of lyricTags){
       if(Array.isArray(tag?.syncText)&&tag.syncText.length){
-        for(const item of tag.syncText)if(typeof item?.text==='string')lyrics.push({time:Number(item.timestamp)/1000,text:item.text});
+        for(const item of tag.syncText)if(typeof item?.text==='string')synced.push({time:Number(item.timestamp)/1000,text:item.text});
       }else if(typeof tag?.text==='string'){
-        for(const line of tag.text.replace(/\r/g,'').split('\n'))if(line.trim())lyrics.push({text:line});
+        const text=tag.text.replace(/\r/g,'').trim();
+        if(!text||seenText.has(text))continue;
+        seenText.add(text);
+        for(const line of text.split('\n'))if(line.trim())plain.push({text:line});
       }
     }
-    lyrics=normalizeLyrics(lyrics);
+    const lyrics=normalizeLyrics(synced.length?synced:plain);
     const picture=Array.isArray(common.picture)&&common.picture[0]?.data?{format:common.picture[0].format||'image/jpeg',data:Buffer.from(common.picture[0].data)}:null;
     if(picture){
       const out=coverCacheFile(track.id,picture.format);
